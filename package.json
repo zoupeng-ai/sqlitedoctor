@@ -1,0 +1,31 @@
+{
+  "name": "@zoupeng-ai/sqlitedoctor",
+  "version": "1.0.0",
+  "description": "Zero-dependency SQLite 3 production concurrency (WAL), PRAGMA tuning, and DDL schema/index auditor with 4-profile production initializer and offline bilingual workbench.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "bin": {
+    "sqlitedoctor": "./bin/sqlitedoctor.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/sqlitedoctor.test.mjs",
+    "demo": "node bin/sqlitedoctor.mjs demo"
+  },
+  "keywords": [
+    "sqlite",
+    "sqlite3",
+    "wal",
+    "pragma",
+    "database",
+    "schema",
+    "performance",
+    "concurrency",
+    "security",
+    "cli"
+  ],
+  "author": "Peng Zou",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

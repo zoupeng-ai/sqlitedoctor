@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SQLiteDoctor — SQLite 3 WAL Concurrency, PRAGMA &amp; Schema Auditor</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-alt: #1e293b;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --high: #fb923c;
+    --crit: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; background: linear-gradient(90deg, #0f172a, #064e3b); }
+  .brand h1 { margin: 0; font-size: 20px; }
+  .brand p { margin: 4px 0 0; color: #cbd5e1; font-size: 13px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button, select { cursor: pointer; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text); padding: 7px 11px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  button:hover { border-color: var(--accent); color: #fff; }
+  button.primary { background: #059669; border-color: #34d399; color: #fff; }
+  main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 18px; }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  textarea { width: 100%; min-height: 340px; background: #060b16; color: #d1fae5; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 12px; resize: vertical; }
+  .score-row { display: grid; grid-template-columns: 130px 1fr; gap: 14px; align-items: center; margin-bottom: 14px; }
+  .grade-box { background: #060b16; border: 2px solid var(--border); border-radius: 10px; text-align: center; padding: 14px 8px; }
+  .grade-letter { font-size: 36px; font-weight: 800; line-height: 1; }
+  .grade-score { font-size: 13px; color: var(--muted); margin-top: 6px; }
+  .pill-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .pill { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); }
+  .pill.crit { color: #fecaca; background: rgba(239,68,68,0.18); border-color: var(--crit); }
+  .pill.high { color: #fed7aa; background: rgba(251,146,60,0.18); border-color: var(--high); }
+  .pill.med { color: #fde68a; background: rgba(245,158,11,0.18); border-color: var(--warn); }
+  .pill.low { color: #bae6fd; background: rgba(56,189,248,0.15); border-color: var(--accent); }
+  .pill.ok { color: #bbf7d0; background: rgba(34,197,94,0.16); border-color: var(--ok); }
+  .finding { border-left: 4px solid var(--border); background: #0b1324; padding: 10px 12px; border-radius: 6px; margin-bottom: 8px; }
+  .finding.critical { border-left-color: var(--crit); }
+  .finding.high { border-left-color: var(--high); }
+  .finding.medium { border-left-color: var(--warn); }
+  .finding.low { border-left-color: var(--accent); }
+  .finding-head { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 700; }
+  .finding-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin: 4px 0; }
+  .finding-fix { font-size: 12px; color: #a7f3d0; }
+  .svg-wrap { background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+  pre.tuner { background: #060b16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: var(--mono); font-size: 11.5px; overflow-x: auto; max-height: 240px; margin: 0; color: #cbd5e1; }
+  footer { text-align: center; padding: 14px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>SQLiteDoctor</h1>
+    <p id="subtitle">Zero-Dependency SQLite 3 Production Concurrency (WAL), PRAGMA Tuning &amp; DDL Schema/Index Auditor</p>
+  </div>
+  <div class="controls">
+    <select id="sel-profile" aria-label="Workload Profile">
+      <option value="web-wal">Profile: web-wal</option>
+      <option value="desktop-local">Profile: desktop-local</option>
+      <option value="edge-high-write">Profile: edge-high-write</option>
+      <option value="financial-strict">Profile: financial-strict</option>
+    </select>
+    <button id="btn-lang">中文 / EN</button>
+    <button id="btn-md">Export Markdown</button>
+    <button id="btn-json">Export JSON</button>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>
+      <span id="lbl-input">SQLite PRAGMA &amp; DDL Schema Input</span>
+      <button class="primary" id="btn-audit">Run Audit</button>
+    </h2>
+    <div class="presets">
+      <button data-preset="bomb" id="p-bomb">SQLITE_BUSY + Corruption Bomb</button>
+      <button data-preset="schema" id="p-schema">Unindexed FK + Float Money</button>
+      <button data-preset="bloat" id="p-bloat">WAL Bloat + Exclusive Lock</button>
+      <button data-preset="hardened" id="p-hardened">Hardened WAL + STRICT (A+)</button>
+    </div>
+    <textarea id="input-area" spellcheck="false"></textarea>
+    <div style="margin-top:14px;">
+      <h2>
+        <span id="lbl-tuner">Production PRAGMA &amp; STRICT Schema Initializer</span>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-apply-tuner">Load &amp; Audit</button>
+          <button id="btn-copy-tuner">Copy SQL</button>
+        </div>
+      </h2>
+      <pre class="tuner" id="tuner-code"></pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2><span id="lbl-results">Concurrency, Durability &amp; Schema Verdict</span><span id="meta-info" style="font-size:12px;color:var(--muted);font-weight:400;"></span></h2>
+    <div class="score-row">
+      <div class="grade-box" id="grade-box">
+        <div class="grade-letter" id="grade-letter">--</div>
+        <div class="grade-score" id="grade-score">0 / 100</div>
+      </div>
+      <div>
+        <div class="pill-row" id="sev-pills"></div>
+        <div id="dim-summary" style="font-size:12px;color:var(--muted);"></div>
+      </div>
+    </div>
+    <div class="svg-wrap" id="svg-chart"></div>
+    <div id="findings-list"></div>
+  </section>
+</main>
+
+<footer>
+  <span id="footer-note">100% Client-Side Offline Execution — Zero External CDNs, Zero Telemetry, Pure Vanilla JS (MIT)</span>
+</footer>
+
+<script type="module">
+const I18N = {
+  en: {
+    subtitle: "Zero-Dependency SQLite 3 Production Concurrency (WAL), PRAGMA Tuning & DDL Schema/Index Auditor",
+    lblInput: "SQLite PRAGMA & DDL Schema Input",
+    btnAudit: "Run Audit",
+    pBomb: "SQLITE_BUSY + Corruption Bomb",
+    pSchema: "Unindexed FK + Float Money",
+    pBloat: "WAL Bloat + Exclusive Lock",
+    pHardened: "Hardened WAL + STRICT (A+)",
+    lblTuner: "Production PRAGMA & STRICT Schema Initializer",
+    btnCopy: "Copy SQL",
+    copied: "Copied!",
+    lblResults: "Concurrency, Durability & Schema Verdict",
+    cleanMsg: "All 18 SQLite 3 concurrency, durability, and schema checks passed cleanly (100/100 Grade A+).",
+    footer: "100% Client-Side Offline Execution — Zero External CDNs, Zero Telemetry, Pure Vanilla JS (MIT)",
+    chartTitle: "3-Dimension SQLite Production Readiness",
+  },
+  zh: {
+    subtitle: "零外部依赖 SQLite 3 生产并发（WAL）、PRAGMA 调优与 DDL Schema/索引防坑审计台",
+    lblInput: "SQLite PRAGMA 与建表 DDL 输入",
+    btnAudit: "立即审计",
+    pBomb: "默认锁死 + 毁库炸弹",
+    pSchema: "无索引外键 + 浮点金额",
+    pBloat: "WAL 无限膨胀 + 独占锁",
+    pHardened: "生产加固 WAL + STRICT（A+ 满分）",
+    lblTuner: "场景感知生产初始化 PRAGMA 与 STRICT 建表模板",
+    btnCopy: "复制 SQL",
+    copied: "已复制！",
+    lblResults: "并发、耐用性与 Schema 三维审计结论",
+    cleanMsg: "全部 18 条 SQLite 3 生产并发、耐用性与 Schema 规则零告警通过（100/100 Grade A+）。",
+    footer: "100% 浏览器本地离线计算 — 零外链 CDN、零网络上传、零遥测（MIT 开源）",
+    chartTitle: "SQLite 生产三维就绪度仪表（并发 / 耐用性 / Schema）",
+  },
+};
+
+function stripComments(sql) {
+  let out = "", i = 0, n = sql.length, s = false, d = false;
+  while (i < n) {
+    const c = sql[i], nx = sql[i + 1];
+    if (s) { out += c; if (c === "'" && nx === "'") { out += nx; i += 2; continue; } if (c === "'") s = false; i++; continue; }
+    if (d) { out += c; if (c === '"') d = false; i++; continue; }
+    if (c === "'") { s = true; out += c; i++; continue; }
+    if (c === '"') { d = true; out += c; i++; continue; }
+    if (c === "-" && nx === "-") { while (i < n && sql[i] !== "\n") { out += " "; i++; } continue; }
+    if (c === "/" && nx === "*") { i += 2; out += "  "; while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) { out += sql[i] === "\n" ? "\n" : " "; i++; } if (i < n) { out += "  "; i += 2; } continue; }
+    out += c; i++;
+  }
+  return out;
+}
+function unq(id) { return String(id ?? "").trim().replace(/^["`\[\]]+|["`\[\]]+$/g, ""); }
+function lineAt(txt, idx) { let l = 1; for (let i = 0; i < idx && i < txt.length; i++) if (txt[i] === "\n") l++; return l; }
+function splitCommas(body) {
+  const parts = []; let cur = "", dep = 0, s = false, d = false;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (s) { cur += c; if (c === "'") s = false; continue; }
+    if (d) { cur += c; if (c === '"') d = false; continue; }
+    if (c === "'") { s = true; cur += c; } else if (c === '"') { d = true; cur += c; }
+    else if (c === "(") { dep++; cur += c; } else if (c === ")") { dep = Math.max(0, dep - 1); cur += c; }
+    else if (c === "," && dep === 0) { parts.push(cur); cur = ""; } else cur += c;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+function parseSqliteInput(rawSql) {
+  const clean = stripComments(String(rawSql ?? "").replace(/\r\n/g, "\n"));
+  const stmts = []; let start = 0, dep = 0, s = false, d = false;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (s) { if (c === "'") s = false; continue; }
+    if (d) { if (c === '"') d = false; continue; }
+    if (c === "'") s = true; else if (c === '"') d = true;
+    else if (c === "(") dep++; else if (c === ")") dep = Math.max(0, dep - 1);
+    else if (c === ";" && dep === 0) { const raw = clean.slice(start, i); if (raw.trim()) stmts.push({ text: raw.trim(), line: lineAt(clean, start + raw.length - raw.trimStart().length) }); start = i + 1; }
+  }
+  const tail = clean.slice(start); if (tail.trim()) stmts.push({ text: tail.trim(), line: lineAt(clean, start + tail.length - tail.trimStart().length) });
+
+  const pragmas = [], pragmaMap = new Map(), tables = [], indexes = [];
+  for (const st of stmts) {
+    const pm = st.text.match(/^PRAGMA\s+(?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)(?:\s*(?:=\s*([^\s;()]+|'[^']*'|"[^"]*")|\(\s*([^)]*?)\s*\)))?$/i);
+    if (pm) { const k = pm[1].toLowerCase(), v = (pm[2] ?? pm[3] ?? "").trim().replace(/^['"]|['"]$/g, ""); const e = { key: k, value: v, line: st.line }; pragmas.push(e); pragmaMap.set(k, e); continue; }
+    const tm = st.text.match(/^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z0-9_"]+\.)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\(([\s\S]*)\)\s*([\s\S]*)$/i);
+    if (tm) {
+      const name = unq(tm[1]), suffix = (tm[3] || "").toUpperCase(), strict = /\bSTRICT\b/.test(suffix);
+      const columns = [], foreignKeys = []; let pkCols = [], hasPk = false, hasAuto = false;
+      for (const rawItem of splitCommas(tm[2])) {
+        const item = rawItem.trim(); if (!item) continue;
+        const tpk = item.match(/^(?:CONSTRAINT\s+\S+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)/i);
+        if (tpk) { hasPk = true; pkCols = tpk[1].split(",").map((c) => unq(c.trim().split(/\s+/)[0]).toLowerCase()).filter(Boolean); continue; }
+        const tfk = item.match(/^(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)/i);
+        if (tfk) { foreignKeys.push({ columns: tfk[1].split(",").map((c) => unq(c).toLowerCase()).filter(Boolean), refTable: unq(tfk[2]), line: st.line }); continue; }
+        if (/^(?:CONSTRAINT\s+\S+\s+)?(?:UNIQUE|CHECK)\s*\(/i.test(item)) continue;
+        const cm = item.match(/^("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*([\s\S]*)$/);
+        if (cm) {
+          const colName = unq(cm[1]), rest = cm[2].trim();
+          const typeM = rest.match(/^([A-Za-z]+(?:\s+(?:PRECISION|VARYING))?(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?)/i);
+          const rawType = typeM && !/^(?:PRIMARY|NOT|NULL|UNIQUE|CHECK|DEFAULT|REFERENCES|COLLATE|GENERATED|CONSTRAINT)\b/i.test(typeM[1].trim()) ? typeM[1].trim() : "";
+          const baseType = rawType.replace(/\([^)]*\)/g, "").trim().toUpperCase();
+          const isPk = /\bPRIMARY\s+KEY\b/i.test(rest), isAuto = /\bAUTOINCREMENT\b/i.test(rest), isUniq = /\bUNIQUE\b/i.test(rest);
+          const refM = rest.match(/\bREFERENCES\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)/i);
+          if (isPk) { hasPk = true; pkCols.push(colName.toLowerCase()); }
+          if (isAuto) hasAuto = true;
+          if (refM) foreignKeys.push({ columns: [colName.toLowerCase()], refTable: unq(refM[1]), line: st.line });
+          columns.push({ name: colName, type: baseType, rawType, isPk, isUniq, line: st.line });
+        }
+      }
+      tables.push({ name, line: st.line, strict, hasPk, hasAuto, columns, foreignKeys, pkCols }); continue;
+    }
+    const im = st.text.match(/^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z0-9_"]+\.)?("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s+ON\s+("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\(([^)]+)\)/i);
+    if (im) indexes.push({ name: unq(im[2]), table: unq(im[3]).toLowerCase(), columns: im[4].split(",").map((c) => unq(c.trim().split(/\s+/)[0]).toLowerCase()).filter(Boolean), line: st.line });
+  }
+  return { pragmas, pragmaMap, tables, indexes, hasPragmas: pragmas.length > 0, hasSchema: tables.length > 0 || indexes.length > 0 };
+}
+
+const SEV_ORD = { critical: 4, high: 3, medium: 2, low: 1 };
+const SEV_PEN = { critical: 22, high: 13, medium: 6, low: 3 };
+const MONEY_RE = /(?:^|_)(?:price|amount|balance|total|cost|fee|salary|revenue|subtotal|tax|cents|usd|eur|cny|money|payment|credit|debit)(?:$|_)/i;
+const SENS_RE = /(?:^|_)(?:password|passwd|secret|api_?key|token|ssn|credit_?card|card_?number|private_?key|auth_?code)(?:$|_)/i;
+const FLOAT_RE = /^(?:REAL|FLOAT|DOUBLE|DOUBLE\s+PRECISION|NUMERIC|DECIMAL)$/;
+const STD_TYPES = new Set(["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"]);
+const pBool = (v) => { const s = String(v ?? "").trim().toLowerCase(); return ["on","1","true","yes"].includes(s) ? true : ["off","0","false","no"].includes(s) ? false : null; };
+const pInt = (v) => { const n = Number.parseInt(String(v ?? "").trim(), 10); return Number.isFinite(n) ? n : null; };
+
+function analyzeSqlite(rawSql, profile = "web-wal") {
+  const parsed = parseSqliteInput(rawSql), pm = parsed.pragmaMap, findings = [];
+  const add = (ruleId, category, severity, title, target, line, evidence, remediation) => findings.push({ ruleId, category, severity, title, target, line, evidence, remediation });
+
+  if (parsed.hasPragmas || !parsed.hasSchema) {
+    const jm = pm.get("journal_mode"), jmVal = (jm?.value || "").toUpperCase();
+    if (!jm || jmVal !== "WAL") add("SQLT001", "concurrency", "critical", "Missing PRAGMA journal_mode = WAL", "journal_mode", jm?.line || 1, jm ? `journal_mode=${jm.value}` : "Defaults to DELETE", "Set `PRAGMA journal_mode = WAL;`.");
+    const bt = pm.get("busy_timeout"), btMs = bt ? pInt(bt.value) : null;
+    if (btMs === null || btMs < 1000) add("SQLT002", "concurrency", "high", "Missing or Low busy_timeout (<1000ms)", "busy_timeout", bt?.line || 1, bt ? `busy_timeout=${bt.value}ms` : "Defaults to 0ms", "Set `PRAGMA busy_timeout = 5000;`.");
+    const fk = pm.get("foreign_keys");
+    if (!fk || pBool(fk.value) !== true) add("SQLT003", "schema", "critical", "Missing PRAGMA foreign_keys = ON", "foreign_keys", fk?.line || 1, fk ? `foreign_keys=${fk.value}` : "Defaults to OFF", "Execute `PRAGMA foreign_keys = ON;` on every connection.");
+    const sy = pm.get("synchronous"), syVal = (sy?.value || "").toUpperCase();
+    if (sy && (syVal === "OFF" || syVal === "0")) add("SQLT004", "durability", "critical", "Corruption Redline: synchronous = OFF", "synchronous", sy.line, "fsync disabled; OS crash corrupts DB", "Set `PRAGMA synchronous = NORMAL;` (or FULL for financial-strict).");
+    else if (jmVal === "WAL" && ["FULL","2","EXTRA","3"].includes(syVal) && profile !== "financial-strict") add("SQLT005", "concurrency", "medium", "WAL Using synchronous = FULL", "synchronous", sy.line, "2-5x write latency vs NORMAL", "Use `PRAGMA synchronous = NORMAL;` in WAL mode.");
+    const cs = pm.get("cache_size"), ts = pm.get("temp_store"), tsVal = (ts?.value || "").toUpperCase();
+    if (!cs || !["MEMORY","2"].includes(tsVal)) add("SQLT006", "concurrency", "medium", "Missing cache_size or temp_store = MEMORY", "cache_size/temp_store", cs?.line || ts?.line || 1, "Default ~2MB cache / disk temp", "Set `PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY;`.");
+    const mm = pm.get("mmap_size"), mmB = mm ? pInt(mm.value) : null;
+    if (mmB === null || mmB <= 0 || mmB > 4294967296) add("SQLT007", "concurrency", "low", "Missing or Oversized mmap_size", "mmap_size", mm?.line || 1, mmB > 4294967296 ? `mmap_size=${mmB} (>4GB)` : "mmap_size disabled", "Set `PRAGMA mmap_size = 268435456;`.");
+    const wac = pm.get("wal_autocheckpoint"), wacP = wac ? pInt(wac.value) : null;
+    if (wacP === null || wacP <= 0) add("SQLT008", "durability", "high", "Missing/Disabled wal_autocheckpoint", "wal_autocheckpoint", wac?.line || 1, wac ? `wal_autocheckpoint=${wac.value}` : "Unbounded -wal growth risk", "Set `PRAGMA wal_autocheckpoint = 1000;`.");
+    const jsl = pm.get("journal_size_limit"), jslV = jsl ? pInt(jsl.value) : null;
+    if (jslV === null || jslV < 0) add("SQLT013", "durability", "medium", "Missing journal_size_limit", "journal_size_limit", jsl?.line || 1, "WAL never truncates after long tx", "Set `PRAGMA journal_size_limit = 67108864;`.");
+    const trs = pm.get("trusted_schema");
+    if (!trs || pBool(trs.value) !== false) add("SQLT015", "durability", "high", "Missing trusted_schema = OFF", "trusted_schema", trs?.line || 1, "Untrusted view/trigger risk", "Set `PRAGMA trusted_schema = OFF;`.");
+    if (!pm.has("optimize")) add("SQLT016", "concurrency", "low", "Missing Periodic PRAGMA optimize", "optimize", 1, "Planner stats may go stale", "Run `PRAGMA optimize;` on close or schedule.");
+    const lm = pm.get("locking_mode");
+    if (lm && lm.value.toUpperCase() === "EXCLUSIVE" && profile !== "desktop-local") add("SQLT018", "concurrency", "high", "locking_mode = EXCLUSIVE Blocks Concurrency", "locking_mode", lm.line, "Blocks other processes/workers", "Set `PRAGMA locking_mode = NORMAL;`.");
+  }
+
+  if (parsed.hasSchema) {
+    const secDel = pBool(pm.get("secure_delete")?.value) === true;
+    for (const t of parsed.tables) {
+      const tLow = t.name.toLowerCase(), tIdx = parsed.indexes.filter((ix) => ix.table === tLow);
+      for (const fk of t.foreignKeys) {
+        const covPk = t.pkCols.length >= fk.columns.length && fk.columns.every((c, i) => t.pkCols[i] === c);
+        const covIx = tIdx.some((ix) => ix.columns.length >= fk.columns.length && fk.columns.every((c, i) => ix.columns[i] === c));
+        const covUq = fk.columns.length === 1 && t.columns.some((c) => c.name.toLowerCase() === fk.columns[0] && (c.isUniq || c.isPk));
+        if (!covPk && !covIx && !covUq) add("SQLT009", "schema", "high", "Unindexed FOREIGN KEY Column", `${t.name}(${fk.columns.join(",")})`, fk.line, `FK -> ${fk.refTable} lacks index`, `CREATE INDEX idx_${tLow}_${fk.columns.join("_")} ON ${t.name}(${fk.columns.join(",")});`);
+      }
+      if (!t.strict) add("SQLT010", "schema", "medium", "Table Missing STRICT", t.name, t.line, "Dynamic typing allows silent type mismatch", `Append STRICT to CREATE TABLE ${t.name}.`);
+      if (t.hasAuto) add("SQLT012", "schema", "low", "Unnecessary AUTOINCREMENT", t.name, t.line, "Extra sqlite_sequence lock/write overhead", "Use `INTEGER PRIMARY KEY`.");
+      if (!t.hasPk) add("SQLT014", "schema", "medium", "Table Missing Explicit PRIMARY KEY", t.name, t.line, "No explicit PRIMARY KEY defined", "Add `id INTEGER PRIMARY KEY`.");
+      const badV = t.columns.filter((c) => /^VARCHAR\s*\(/i.test(c.rawType) || (c.type && !STD_TYPES.has(c.type) && !FLOAT_RE.test(c.type)));
+      if (badV.length) add("SQLT014", "schema", "medium", "Non-Standard VARCHAR/Type in SQLite", `${t.name}.${badV[0].name}`, t.line, badV.map((c) => `${c.name} ${c.rawType}`).join(", "), "Use native INTEGER/TEXT/REAL/BLOB.");
+      for (const col of t.columns) {
+        if (MONEY_RE.test(col.name) && FLOAT_RE.test(col.type)) add("SQLT011", "schema", "high", "Floating-Point Used for Money", `${t.name}.${col.name}`, col.line, `${col.name} ${col.rawType} loses precision`, `Store cents as \`${col.name}_cents INTEGER\`.`);
+        if (SENS_RE.test(col.name) && !secDel) add("SQLT017", "durability", "high", "Sensitive Column Without secure_delete = ON", `${t.name}.${col.name}`, col.line, "Deleted pages retain residue", "Hash/encrypt values & enable `PRAGMA secure_delete = ON;`.");
+      }
+    }
+  }
+
+  findings.sort((a, b) => SEV_ORD[b.severity] - SEV_ORD[a.severity] || a.ruleId.localeCompare(b.ruleId) || a.line - b.line);
+  const sevCounts = { critical: 0, high: 0, medium: 0, low: 0 }, dimDed = { concurrency: 0, durability: 0, schema: 0 };
+  let pen = 0;
+  for (const f of findings) { sevCounts[f.severity]++; pen += SEV_PEN[f.severity]; dimDed[f.category] += SEV_PEN[f.severity]; }
+  const score = Math.max(0, Math.min(100, 100 - pen));
+  const grade = score >= 97 ? "A+" : score >= 90 ? "A" : score >= 80 ? "B" : score >= 70 ? "C" : score >= 55 ? "D" : "F";
+  return {
+    score, grade, profile, findings, sevCounts,
+    dimensions: { concurrency: Math.max(0, 100 - dimDed.concurrency), durability: Math.max(0, 100 - dimDed.durability), schema: Math.max(0, 100 - dimDed.schema) },
+    counts: { pragmas: parsed.pragmas.length, tables: parsed.tables.length, indexes: parsed.indexes.length },
+  };
+}
+
+const PROFILE_SQL = {
+  "web-wal": "-- SQLiteDoctor Hardened Init (web-wal)\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA busy_timeout = 5000;\nPRAGMA foreign_keys = ON;\nPRAGMA cache_size = -64000;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 268435456;\nPRAGMA wal_autocheckpoint = 1000;\nPRAGMA journal_size_limit = 67108864;\nPRAGMA trusted_schema = OFF;\nPRAGMA locking_mode = NORMAL;\nPRAGMA secure_delete = ON;\nPRAGMA optimize;\n\nCREATE TABLE accounts (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL UNIQUE,\n  balance_cents INTEGER NOT NULL DEFAULT 0\n) STRICT;\n\nCREATE TABLE orders (\n  id INTEGER PRIMARY KEY,\n  account_id INTEGER NOT NULL REFERENCES accounts(id),\n  amount_cents INTEGER NOT NULL\n) STRICT;\n\nCREATE INDEX idx_orders_account_id ON orders(account_id);\n",
+  "desktop-local": "-- SQLiteDoctor Hardened Init (desktop-local)\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA busy_timeout = 3000;\nPRAGMA foreign_keys = ON;\nPRAGMA cache_size = -32000;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 134217728;\nPRAGMA wal_autocheckpoint = 1000;\nPRAGMA journal_size_limit = 33554432;\nPRAGMA trusted_schema = OFF;\nPRAGMA locking_mode = NORMAL;\nPRAGMA secure_delete = ON;\nPRAGMA optimize;\n",
+  "edge-high-write": "-- SQLiteDoctor Hardened Init (edge-high-write)\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA busy_timeout = 10000;\nPRAGMA foreign_keys = ON;\nPRAGMA cache_size = -128000;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 536870912;\nPRAGMA wal_autocheckpoint = 2000;\nPRAGMA journal_size_limit = 134217728;\nPRAGMA trusted_schema = OFF;\nPRAGMA locking_mode = NORMAL;\nPRAGMA secure_delete = ON;\nPRAGMA optimize;\n",
+  "financial-strict": "-- SQLiteDoctor Hardened Init (financial-strict)\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA busy_timeout = 8000;\nPRAGMA foreign_keys = ON;\nPRAGMA cache_size = -64000;\nPRAGMA temp_store = MEMORY;\nPRAGMA mmap_size = 268435456;\nPRAGMA wal_autocheckpoint = 500;\nPRAGMA journal_size_limit = 67108864;\nPRAGMA trusted_schema = OFF;\nPRAGMA locking_mode = NORMAL;\nPRAGMA secure_delete = ON;\nPRAGMA optimize;\n",
+};
+
+const PRESETS = {
+  bomb: "PRAGMA journal_mode = DELETE;\nPRAGMA synchronous = OFF;\nPRAGMA busy_timeout = 0;\nPRAGMA foreign_keys = OFF;\n",
+  schema: "CREATE TABLE users (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  email VARCHAR(255) NOT NULL,\n  password TEXT NOT NULL,\n  balance REAL NOT NULL\n);\nCREATE TABLE orders (\n  code TEXT,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  total_amount FLOAT NOT NULL\n);\n",
+  bloat: "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA busy_timeout = 5000;\nPRAGMA foreign_keys = ON;\nPRAGMA wal_autocheckpoint = 0;\nPRAGMA locking_mode = EXCLUSIVE;\nPRAGMA mmap_size = 8589934592;\n",
+  hardened: PROFILE_SQL["web-wal"],
+};
+
+let lang = "en", lastReport = null;
+
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function renderSvg(rep) {
+  const gauges = [
+    { name: "Concurrency", val: rep.dimensions.concurrency, x: 75 },
+    { name: "Durability", val: rep.dimensions.durability, x: 205 },
+    { name: "Schema", val: rep.dimensions.schema, x: 335 },
+  ];
+  const r = 42, circ = 2 * Math.PI * r;
+  const items = gauges.map((g) => {
+    const off = circ * (1 - g.val / 100);
+    const col = g.val >= 90 ? "#22c55e" : g.val >= 70 ? "#f59e0b" : "#ef4444";
+    return `<g transform="translate(${g.x},82)">` +
+      `<circle r="${r}" fill="none" stroke="#1e293b" stroke-width="10"/>` +
+      `<circle r="${r}" fill="none" stroke="${col}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" transform="rotate(-90)"/>` +
+      `<text y="5" text-anchor="middle" fill="#e2e8f0" font-size="16" font-weight="800" font-family="monospace">${g.val}</text>` +
+      `<text y="62" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="sans-serif">${g.name}</text></g>`;
+  }).join("");
+  return `<svg viewBox="0 0 410 156" width="100%" height="156" role="img" aria-label="3D Readiness Gauges">` +
+    `<text x="10" y="18" fill="#cbd5e1" font-size="12" font-weight="700">${I18N[lang].chartTitle}</text>${items}</svg>`;
+}
+
+function runAudit() {
+  const prof = document.getElementById("sel-profile").value;
+  const rep = analyzeSqlite(document.getElementById("input-area").value, prof);
+  lastReport = rep;
+  const col = rep.score >= 90 ? "var(--ok)" : rep.score >= 70 ? "var(--warn)" : "var(--crit)";
+  document.getElementById("grade-letter").textContent = rep.grade;
+  document.getElementById("grade-letter").style.color = col;
+  document.getElementById("grade-box").style.borderColor = col;
+  document.getElementById("grade-score").textContent = `${rep.score} / 100`;
+  document.getElementById("meta-info").textContent = `PRAGMAs: ${rep.counts.pragmas} · Tables: ${rep.counts.tables} · Indexes: ${rep.counts.indexes}`;
+  document.getElementById("sev-pills").innerHTML = rep.findings.length === 0
+    ? `<span class="pill ok">0 Findings — PASS</span>`
+    : `<span class="pill crit">Critical: ${rep.sevCounts.critical}</span><span class="pill high">High: ${rep.sevCounts.high}</span><span class="pill med">Medium: ${rep.sevCounts.medium}</span><span class="pill low">Low: ${rep.sevCounts.low}</span>`;
+  document.getElementById("dim-summary").textContent = `Concurrency ${rep.dimensions.concurrency} · Durability ${rep.dimensions.durability} · Schema ${rep.dimensions.schema}`;
+  document.getElementById("svg-chart").innerHTML = renderSvg(rep);
+  document.getElementById("findings-list").innerHTML = rep.findings.length === 0
+    ? `<div class="finding" style="border-left-color:var(--ok);color:#bbf7d0;">${I18N[lang].cleanMsg}</div>`
+    : rep.findings.map((f) =>
+      `<div class="finding ${f.severity}"><div class="finding-head"><span>${f.ruleId} — ${esc(f.title)}</span><span style="text-transform:uppercase;">${f.severity}</span></div>` +
+      `<div class="finding-meta">${esc(f.target)} (line ${f.line}) · ${esc(f.evidence)}</div><div class="finding-fix">Fix: ${esc(f.remediation)}</div></div>`
+    ).join("");
+}
+
+function updateTuner() {
+  const prof = document.getElementById("sel-profile").value;
+  document.getElementById("tuner-code").textContent = PROFILE_SQL[prof];
+}
+
+function applyLang() {
+  const t = I18N[lang];
+  document.getElementById("subtitle").textContent = t.subtitle;
+  document.getElementById("lbl-input").textContent = t.lblInput;
+  document.getElementById("btn-audit").textContent = t.btnAudit;
+  document.getElementById("p-bomb").textContent = t.pBomb;
+  document.getElementById("p-schema").textContent = t.pSchema;
+  document.getElementById("p-bloat").textContent = t.pBloat;
+  document.getElementById("p-hardened").textContent = t.pHardened;
+  document.getElementById("lbl-tuner").textContent = t.lblTuner;
+  document.getElementById("btn-copy-tuner").textContent = t.btnCopy;
+  document.getElementById("lbl-results").textContent = t.lblResults;
+  document.getElementById("footer-note").textContent = t.footer;
+  runAudit();
+}
+
+function downloadBlob(name, mime, content) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 500);
+}
+
+document.getElementById("btn-audit").addEventListener("click", runAudit);
+document.getElementById("btn-lang").addEventListener("click", () => { lang = lang === "en" ? "zh" : "en"; applyLang(); });
+document.getElementById("sel-profile").addEventListener("change", () => { updateTuner(); runAudit(); });
+document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => { document.getElementById("input-area").value = PRESETS[b.dataset.preset]; runAudit(); }));
+document.getElementById("btn-apply-tuner").addEventListener("click", () => { document.getElementById("input-area").value = PROFILE_SQL[document.getElementById("sel-profile").value]; runAudit(); });
+document.getElementById("btn-copy-tuner").addEventListener("click", () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(document.getElementById("tuner-code").textContent).catch(() => {});
+  const b = document.getElementById("btn-copy-tuner"); b.textContent = I18N[lang].copied;
+  setTimeout(() => { b.textContent = I18N[lang].btnCopy; }, 1200);
+});
+document.getElementById("btn-json").addEventListener("click", () => { if (lastReport) downloadBlob("sqlitedoctor-report.json", "application/json", JSON.stringify(lastReport, null, 2)); });
+document.getElementById("btn-md").addEventListener("click", () => {
+  if (!lastReport) return;
+  const rows = lastReport.findings.map((f) => `| ${f.ruleId} | ${f.severity} | ${f.target} | ${f.title} |`).join("\n");
+  downloadBlob("sqlitedoctor-report.md", "text/markdown", `# SQLiteDoctor Audit\n\n- Score: ${lastReport.score}/100 (${lastReport.grade})\n\n| Rule | Severity | Target | Issue |\n|---|---|---|---|\n${rows}\n`);
+});
+
+updateTuner();
+document.getElementById("input-area").value = PRESETS.bomb;
+applyLang();
+</script>
+</body>
+</html>
